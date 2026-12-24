@@ -174,7 +174,7 @@ module "source_db" {
   db_name           = "cdcsourcedb"
   allocated_storage = 100
   engine            = "postgres"
-  engine_version    = "17.5"
+  engine_version    = "16.8"
   instance_class    = "db.t4g.large"
   multi_az          = true
   username          = tostring(data.vault_generic_secret.rds.data["username"])
@@ -192,8 +192,8 @@ module "source_db" {
   max_allocated_storage                 = 500
   performance_insights_enabled          = true
   performance_insights_retention_period = 7
-  parameter_group_name                  = "cdc-postgres17-params"
-  parameter_group_family                = "postgres17"
+  parameter_group_name                  = "cdc-postgres16-params"
+  parameter_group_family                = "postgres16"
   parameters = [
     {
       name         = "rds.logical_replication"
@@ -250,13 +250,31 @@ resource "null_resource" "setup_postgres_cdc" {
   depends_on = [module.source_db]
   provisioner "local-exec" {
     command = <<-EOT
+    if command -v aws >/dev/null 2>&1; then
+      PARAM_STATUS=$(aws rds describe-db-instances \
+        --region "${var.aws_region}" \
+        --db-instance-identifier "${module.source_db.db_instance_id}" \
+        --query "DBInstances[0].DBParameterGroups[0].ParameterApplyStatus" \
+        --output text 2>/dev/null || true)
+
+      if [ "$PARAM_STATUS" = "pending-reboot" ]; then
+        echo "Rebooting RDS instance ${module.source_db.db_instance_id} to apply logical replication parameters..."
+        aws rds reboot-db-instance \
+          --region "${var.aws_region}" \
+          --db-instance-identifier "${module.source_db.db_instance_id}" >/dev/null
+        aws rds wait db-instance-available \
+          --region "${var.aws_region}" \
+          --db-instance-identifier "${module.source_db.db_instance_id}"
+      fi
+    fi
+
     export PGPASSWORD="${data.vault_generic_secret.rds.data["password"]}"
     DB_HOST="${split(":", module.source_db.endpoint)[0]}"
     DB_USER="${data.vault_generic_secret.rds.data["username"]}"
     DB_NAME="cdcsourcedb"
 
     if ! pg_isready -h "$DB_HOST" -p 5432 -U "$DB_USER" -t 5 >/dev/null 2>&1; then
-      echo "RDS not reachable from this host. Run the SQL in scripts/cdc_setup.sql from the test instance."
+      echo "RDS not reachable from this host. Run the SQL in scripts/cdc_setup.sql from the test instance before starting the Debezium connector."
       exit 0
     fi
 
@@ -307,7 +325,7 @@ replica.lag.time.max.ms=30000
 
 # Message size limits (important for CDC payloads)
 message.max.bytes=1048588
-replica.fetch.max.bytes=1048576
+replica.fetch.max.bytes=1048588
 socket.request.max.bytes=104857600
 
 # Compression for storage efficiency
@@ -958,7 +976,7 @@ module "rds_replication_lag_alarm" {
   namespace           = "AWS/RDS"
   period              = "60"
   statistic           = "Maximum"
-  threshold           = "1000" # 1000 MB
+  threshold           = "1073741824" # 1 GB in bytes
   alarm_description   = "RDS replication slot lag is high - CDC may be falling behind"
   alarm_actions       = [module.cdc_alarm_notifications.topic_arn]
   ok_actions          = [module.cdc_alarm_notifications.topic_arn]
@@ -1036,8 +1054,9 @@ module "msk_cpu_alarm" {
 
 # MSK Disk Space Usage
 module "msk_disk_alarm" {
+  for_each            = local.broker_ids
   source              = "./modules/cloudwatch/cloudwatch-alarm"
-  alarm_name          = "msk-high-disk-usage"
+  alarm_name          = "msk-high-disk-broker-${each.key}"
   comparison_operator = "GreaterThanThreshold"
   evaluation_periods  = "2"
   metric_name         = "KafkaDataLogsDiskUsed"
@@ -1045,12 +1064,13 @@ module "msk_disk_alarm" {
   period              = "300"
   statistic           = "Average"
   threshold           = "80" # 80% disk usage
-  alarm_description   = "MSK disk usage is above 80%"
+  alarm_description   = "MSK broker ${each.key} disk usage is above 80%"
   alarm_actions       = [module.cdc_alarm_notifications.topic_arn]
   ok_actions          = [module.cdc_alarm_notifications.topic_arn]
 
   dimensions = {
     "Cluster Name" = module.msk_cluster.cluster_name
+    "Broker ID"    = each.key
   }
 }
 
@@ -1116,8 +1136,9 @@ module "msk_active_controller_alarm" {
 
 # MSK Network Throughput (Incoming)
 module "msk_network_in_alarm" {
+  for_each            = local.broker_ids
   source              = "./modules/cloudwatch/cloudwatch-alarm"
-  alarm_name          = "msk-high-network-incoming"
+  alarm_name          = "msk-high-network-in-broker-${each.key}"
   comparison_operator = "GreaterThanThreshold"
   evaluation_periods  = "2"
   metric_name         = "BytesInPerSec"
@@ -1125,12 +1146,13 @@ module "msk_network_in_alarm" {
   period              = "300"
   statistic           = "Average"
   threshold           = "100000000" # 100 MB/s
-  alarm_description   = "MSK incoming network throughput is high"
+  alarm_description   = "MSK broker ${each.key} incoming network throughput is high"
   alarm_actions       = [module.cdc_alarm_notifications.topic_arn]
   ok_actions          = [module.cdc_alarm_notifications.topic_arn]
 
   dimensions = {
     "Cluster Name" = module.msk_cluster.cluster_name
+    "Broker ID"    = each.key
   }
 }
 
@@ -1152,6 +1174,7 @@ module "msk_consumer_lag_alarm" {
   dimensions = {
     "Cluster Name"   = module.msk_cluster.cluster_name
     "Consumer Group" = "connect-s3-sink-connector"
+    "Topic"          = "postgres-cdc.public.heartbeat"
   }
 }
 
